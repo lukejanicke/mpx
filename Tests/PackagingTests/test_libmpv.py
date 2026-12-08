@@ -56,6 +56,43 @@ class LibmpvProvenanceTests(unittest.TestCase):
 
 
 class SourceMirrorTests(unittest.TestCase):
+    def test_verified_cache_removes_stale_partial_without_inventing_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            cache.mkdir()
+            url = "https://example/source.tar.xz"
+            data = b"verified archived source"
+            checksum = hashlib.sha256(data).hexdigest()
+            key = hashlib.sha256(url.encode()).hexdigest()
+            (cache / key).write_bytes(data)
+            partial = cache / (key + ".part")
+            partial.write_bytes(b"previous incomplete download")
+            with patch("package.support.run") as download:
+                result = fetch_source(({"url": url, "sha256": checksum}, root / "source.tar.xz", cache))
+            download.assert_not_called()
+            self.assertFalse(partial.exists())
+            self.assertEqual((root / "source.tar.xz").read_bytes(), data)
+            self.assertIsNone(result["download_url"])
+            self.assertFalse((cache / (key + ".url")).exists())
+
+    def test_cancelled_download_removes_partial_bytes_without_publishing_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            cache.mkdir()
+            url = "https://example/source.tar.xz"
+            key = hashlib.sha256(url.encode()).hexdigest()
+            def interrupted_download(args, **kwargs):
+                Path(args[-1]).write_bytes(b"partial download")
+                raise SystemExit(143)
+            with patch("package.support.run", side_effect=interrupted_download):
+                with self.assertRaises(SystemExit):
+                    fetch_source(({"url": url, "sha256": "0" * 64}, root / "source.tar.xz", cache))
+            self.assertFalse((cache / key).exists())
+            self.assertFalse((cache / (key + ".part")).exists())
+            self.assertFalse((cache / (key + ".url")).exists())
+
     def test_interrupted_origin_write_does_not_publish_cache(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -74,13 +111,13 @@ class SourceMirrorTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(22, args)
                 Path(args[-1]).write_bytes(data)
 
-            with patch("package.SOURCE_MIRRORS", {primary: (checksum, mirror)}), patch("package.subprocess.run", side_effect=download):
+            with patch("package.SOURCE_MIRRORS", {primary: (checksum, mirror)}), patch("package.support.run", side_effect=download):
                 with patch.object(Path, "write_text", side_effect=OSError("interrupted metadata write")):
                     with self.assertRaisesRegex(OSError, "interrupted metadata write"):
                         fetch_source((resource, root / "first.tar.xz", cache))
             self.assertFalse((cache / key).exists())
             self.assertFalse(origin.exists())
-            with patch("package.SOURCE_MIRRORS", {primary: (checksum, mirror)}), patch("package.subprocess.run", side_effect=download):
+            with patch("package.SOURCE_MIRRORS", {primary: (checksum, mirror)}), patch("package.support.run", side_effect=download):
                 result = fetch_source((resource, root / "second.tar.xz", cache))
             self.assertEqual(result["url"], primary)
             self.assertEqual(result["download_url"], mirror)
@@ -116,7 +153,7 @@ class SourceMirrorTests(unittest.TestCase):
             cache.mkdir()
             def download(args, **kwargs):
                 Path(args[-1]).write_bytes(b"<html>unexpected response</html>")
-            with patch("package.subprocess.run", side_effect=download):
+            with patch("package.support.run", side_effect=download):
                 with self.assertRaisesRegex(RuntimeError, "Invalid source archive"):
                     fetch_source(({"url": "https://github.com/example/source.git", "specs": {"revision": "a" * 40}}, root / "archive.tar.gz", cache))
 
@@ -132,7 +169,7 @@ class SourceMirrorTests(unittest.TestCase):
             primary = "https://primary/source.tar.bz2"
             def download(args, **kwargs):
                 Path(args[-1]).write_bytes(data if snapshot.as_uri() in args else b"unexpected response")
-            with patch("package.SOURCE_FALLBACKS", {primary: checksum}), patch("package.FALLBACK_DIRECTORY", root), patch("package.subprocess.run", side_effect=download):
+            with patch("package.SOURCE_FALLBACKS", {primary: checksum}), patch("package.FALLBACK_DIRECTORY", root), patch("package.support.run", side_effect=download):
                 result = fetch_source(({"url": primary, "sha256": checksum}, root / "archive.tar.bz2", cache))
                 self.assertEqual(result["archive_sha256"], checksum)
                 self.assertTrue(result["download_url"].startswith("repository:"))
@@ -150,7 +187,7 @@ class SourceMirrorTests(unittest.TestCase):
                 if primary in args:
                     raise subprocess.CalledProcessError(22, args)
                 Path(args[-1]).write_bytes(data)
-            with patch("package.SOURCE_MIRRORS", {primary: (checksum, mirror)}), patch("package.subprocess.run", side_effect=download):
+            with patch("package.SOURCE_MIRRORS", {primary: (checksum, mirror)}), patch("package.support.run", side_effect=download):
                 resource = {"url": primary, "sha256": checksum}
                 result = fetch_source((resource, root / "archive.tar.xz", cache))
                 self.assertEqual(result["download_url"], mirror)
@@ -169,7 +206,7 @@ class SourceMirrorTests(unittest.TestCase):
                 if primary in args:
                     raise subprocess.CalledProcessError(22, args)
                 Path(args[-1]).write_bytes(b"wrong source")
-            with patch("package.SOURCE_MIRRORS", {primary: (checksum, mirror)}), patch("package.subprocess.run", side_effect=download):
+            with patch("package.SOURCE_MIRRORS", {primary: (checksum, mirror)}), patch("package.support.run", side_effect=download):
                 with self.assertRaisesRegex(RuntimeError, "Source checksum mismatch"):
                     fetch_source(({"url": primary, "sha256": checksum}, root / "archive.tar.xz", cache))
                 self.assertFalse((cache / hashlib.sha256(primary.encode()).hexdigest()).exists())

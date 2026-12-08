@@ -71,6 +71,22 @@ jobs:
           cd build/release
           shasum -a 256 -c SHA256SUMS.txt
 
+      - name: Clean test build artifacts
+        if: always()
+        env:
+          MPX_TEST_SCRATCH_PATH: ${{ runner.temp }}/mpx-tests
+        run: |
+          rm -rf -- "$MPX_TEST_SCRATCH_PATH"
+          if [ -f scripts/workflow_support.py ]; then
+            python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'scripts')
+          from workflow_support import workflow_lock
+          with workflow_lock():
+              pass  # Recover abandoned owned staging; preserve release assets.
+          PY
+          fi
+
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: mpx-${{ env.RELEASE_VERSION }}-release

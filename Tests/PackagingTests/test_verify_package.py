@@ -63,6 +63,7 @@ class PackagedTestIsolationTests(unittest.TestCase):
         self.staging_mock.return_value.__enter__.return_value = self.staging
         self.prefix_mock = self.enterContext(patch.object(verifier, "verify_prefix", return_value=(self.library, {})))
         self.run_mock = self.enterContext(patch.object(verifier.subprocess, "run", side_effect=self.run_command))
+        self.managed_run_mock = self.enterContext(patch.object(verifier.support, "run", side_effect=self.run_command))
         self.enterContext(patch.object(verifier.subprocess, "check_output", side_effect=self.command_output))
         self.enterContext(patch.object(verifier, "dependencies", side_effect=lambda binary: list(self.links.get(binary, []))))
         self.enterContext(redirect_stdout(self.output))
@@ -80,7 +81,7 @@ class PackagedTestIsolationTests(unittest.TestCase):
             return "arm64\n"
         if args == ["xcrun", "--find", "xctest"]:
             return str(self.xctest) + "\n"
-        if args == ["xcrun", "--show-sdk-platform-path"]:
+        if args == ["xcrun", "--sdk", "macosx", "--show-sdk-platform-path"]:
             return str(self.platform) + "\n"
         if args[:4] == ["otool", "-arch", "arm64", "-l"]:
             return "\n".join(f"Load command {i}\n          cmd LC_RPATH\n      cmdsize 40\n         path {path} (offset 12)"
@@ -101,6 +102,7 @@ class PackagedTestIsolationTests(unittest.TestCase):
         self.prefix_mock.assert_not_called()
         self.staging_mock.assert_not_called()
         self.run_mock.assert_not_called()
+        self.managed_run_mock.assert_not_called()
 
     def test_invalid_prefix_fails_before_staging_or_commands(self):
         self.prefix_mock.side_effect = RuntimeError("Built libmpv checksum mismatch")
@@ -108,6 +110,7 @@ class PackagedTestIsolationTests(unittest.TestCase):
             self.verify()
         self.staging_mock.assert_not_called()
         self.run_mock.assert_not_called()
+        self.managed_run_mock.assert_not_called()
 
     def test_relocates_selected_library_and_preserves_verified_xcode_runtime(self):
         with patch.dict(verifier.os.environ, {"DYLD_LIBRARY_PATH": str(self.root), "MPX_EXPECT_AUDIO_OUTPUT": "coreaudio"}):
@@ -175,6 +178,28 @@ class PackagedTestIsolationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unresolved/external release dependency"):
             self.verify()
         self.assert_tests_not_run()
+
+    def test_existing_app_verification_is_read_only_and_does_not_stage(self):
+        app = self.staging / "mpx.app"
+        before = {str(path.relative_to(app)): path.read_bytes() for path in app.rglob("*") if path.is_file()}
+        info = verifier.verify_app(app)
+        self.assertEqual(info["CFBundleExecutable"], "mpx-app")
+        self.staging_mock.assert_not_called()
+        self.assertEqual(self.commands, [["codesign", "--verify", "--deep", "--strict", str(app)]])
+        self.assertEqual(before, {str(path.relative_to(app)): path.read_bytes() for path in app.rglob("*") if path.is_file()})
+
+    def test_existing_app_rejects_external_frameworks_directory(self):
+        external = self.root / "external-frameworks"
+        self.frameworks.rename(external)
+        self.frameworks.symlink_to(external, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "Frameworks directory must be inside"):
+            verifier.verify_app(self.staging / "mpx.app")
+
+    def test_existing_app_rejects_executable_path_from_plist(self):
+        app = self.staging / "mpx.app"
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "../outside"}))
+        with self.assertRaisesRegex(RuntimeError, "Invalid release executable name"):
+            verifier.verify_app(app)
 
 
 if __name__ == "__main__":

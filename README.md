@@ -14,7 +14,7 @@ The release is ad-hoc signed, **not Developer ID signed or notarised**. macOS ma
 
 ## Clone and build
 
-For agent-assisted updates, follow [AGENTS.md](AGENTS.md) and the [local update workflow](PACKAGING.md#local-update-workflow): test one temporary self-contained candidate, then install that same app and clean its temporary artifacts after user acceptance. The designated candidate is `build/development.noindex/mpx.app`. Script integration is pending; the low-level commands below still produce and launch the legacy development build.
+For agent-assisted updates, follow [AGENTS.md](AGENTS.md) and the [local update workflow](PACKAGING.md#local-update-workflow): test one temporary self-contained candidate, then install that same app and clean its temporary artifacts after user acceptance. The managed scripts keep the candidate at `build/development.noindex/mpx.app`.
 
 Install Xcode 27 or later with its command-line tools, and [Homebrew](https://brew.sh/). Complete Xcode’s initial setup before building. Then:
 
@@ -23,10 +23,10 @@ git clone https://github.com/lukejanicke/mpx.git
 cd mpx
 brew install mpv pkgconf python
 scripts/build.sh
-open build/mpx.app
+bin/mpx
 ```
 
-The build script compiles the pinned patched libmpv into a private prefix under `build/libmpv`, using existing Homebrew dependencies. It does not replace Homebrew libraries. Python 3.12 or later is required; Meson and Ninja are installed in a private build environment. The first build takes longer; later builds reuse the verified library. The script also creates `build/mpx.zip`; that development ZIP requires its local build prefix and Homebrew dependencies. Use `scripts/package.sh` to create a self-contained release instead; see [PACKAGING.md](PACKAGING.md).
+The build script compiles the pinned patched libmpv into a private prefix under `build/libmpv`, using existing Homebrew dependencies, then bundles the playback libraries into the candidate. It runs the local tests and repeats playback tests against the bundled libraries. Python 3.12 or later is required; Meson and Ninja are installed in a private build environment. The first build takes longer; later builds reuse verified libraries and source downloads. No Homebrew library is replaced. Temporary build and test artifacts are tracked and cleaned, while the candidate remains for your testing.
 
 Launch from the cloned source directory:
 
@@ -35,9 +35,11 @@ bin/mpx
 bin/mpx '/path/to/video.mkv'
 ```
 
-For the downloaded app installed in Applications, use `open -a mpx '/path/to/video.mkv'`.
+The build prints a candidate payload SHA-256, which excludes filesystem extended metadata. After testing and accepting that candidate, run `scripts/install.sh --accepted SHA256` with that value. This replaces `/Applications/mpx.app` with the tested app and removes the temporary candidate and staging. Use `python3 scripts/lifecycle.py status` to inspect the candidate. See [PACKAGING.md](PACKAGING.md) for recovery, deliberate discard and public release packaging.
 
-The launcher returns immediately. Each file opens in an empty window if one is available; otherwise it opens a new window. Dragging a file onto a video replaces it. File > New Window, File > Open, Open Recent, Finder's Open With, and the Dock are supported.
+For the app installed in Applications, use `open -a mpx '/path/to/video.mkv'`.
+
+The development launcher verifies the candidate and opens that exact app, reusing it if already running or checking the new instance before returning. Within an app instance, each file opens in an empty window if one is available; otherwise it opens a new window. Dragging a file onto a video replaces it. File > New Window, File > Open, Open Recent, Finder's Open With, and the Dock are supported.
 
 The app plays on opening and remembers each file's previous position. Completed videos reopen at the beginning. Closing the last window leaves the app running in the Dock; Command–Q quits.
 
@@ -80,14 +82,14 @@ Zoom ranges from fit to 8× and anchors at the pointer. Panning stops at the ima
 ## Dependencies and local data
 
 - Xcode / Swift, Python 3.12 or later, and Homebrew's `mpv` and `pkgconf` are needed to build. `brew install mpv pkgconf python` installs the dependencies if absent.
-- Development builds use mpx's pinned patched libmpv and Homebrew dependencies at runtime. The build scripts select the private library automatically. Downloadable release apps include the linked libraries inside the app bundle.
+- Compilation and tests use mpx's pinned patched libmpv and Homebrew dependencies. The managed test candidate, installed app and downloadable release apps include their playback libraries inside the app bundle.
 - The libmpv patch corrects Core Audio initialization on macOS 27. Audio-output selection remains automatic; AVFoundation retains its per-player volume/mute workaround if selected.
 - The renderer uses libmpv's OpenGL render API. OpenGL is deprecated by Apple but remains available on the target Mac. This version targets SDR output; native HDR/extended-dynamic-range output has not been implemented.
 - Playback history is local JSON at `~/Library/Application Support/mpx/playback-history.json`. It is saved every five seconds, on file replacement, close, and quit. Replacing a file at the same path resets its stored position. History is limited to 1,000 entries.
 - macOS manages Open Recent separately. Audio volume is saved in the app's local preferences.
 - No network media opening, mpv configuration loading, scripts, plugins, playlists UI, or playback history service.
 
-File Provider/Finder can attach metadata to app bundles in Documents after signing; keeping the runnable app in Applications avoids that packaging issue.
+File Provider/Finder can attach metadata to app bundles in Documents after signing. The workflow handles that specific signature-check error using an identical-payload temporary copy without modifying or re-signing the original candidate; see the [verification details](PACKAGING.md#prepare-and-test).
 
 ## Licence
 
@@ -100,24 +102,15 @@ SF Symbols are Apple-provided assets under Apple’s SDK licence, not the GPL. T
 ## Verification
 
 ```sh
-(
-set -eu
 scripts/make-fixtures.sh
-MPX_TEST_SCRATCH_PATH=$(mktemp -d "${TMPDIR:-/tmp}/mpx-tests.XXXXXX")
-export MPX_TEST_SCRATCH_PATH
-trap 'rm -rf -- "$MPX_TEST_SCRATCH_PATH"' 0
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
 MPX_TEST_VIDEO_PATH="$PWD/build/fixtures/h264.mp4" \
 MPX_TEST_FIXTURE_DIRECTORY="$PWD/build/fixtures" scripts/test.sh
-)
 ```
 
 Tests cover time input, scan acceleration, pointer-centred zoom, pan limits, return to fit, resume-file identity, completed-file handling, decoding, resume autoplay, exact paused seeking, playback error reporting, scan state restoration, saved-history reloading, and rendering after paused window resizing. The window tests verify the centred 16:9 empty-window default, matching content proportions on portrait/ultrawide file replacement, native resize ratio configuration, and rendered content without added margins at constrained sizes. Video-click tests cover immediate single-click playback, double-click fullscreen with play/pause state restoration, overlay exclusions, and click cancellation. Volume tests cover every icon boundary and clicking the speaker to mute/unmute without changing the volume setting. Scrubbing tests cover input clamping, hover-thumb proximity, stable drag position, exact release seeking, pause/mute restoration, and saving the selected position. Overlay tests verify independent centring, alignment and non-overlapping groups in wide and narrow windows, preserved button sizes, and hover-time mapping without seeking. The codec fixtures are H.264/MP4, HEVC/MKV, VP9/WebM, AV1/MKV, MPEG-4/AVI, and FFV1/MKV. Packaging tests cover provenance rejection, build-cache invalidation, packaged-test isolation, unknown private libraries, interrupted source-cache metadata and checksum-preserving source fallbacks.
 
 GitHub's hosted runner cannot always create accelerated OpenGL. CI may explicitly skip the display-dependent tests in that environment; the complete suite and playback inspection must pass locally on a supported physical Mac before approving a release.
 
-`scripts/test.sh` stages XCTest builds outside Documents to avoid Finder metadata breaking test-bundle signatures. The script currently leaves its scratch directory behind; the subshell above creates and cleans its own scratch directory on normal exit, failure or catchable termination. Agent-managed updates must also record the scratch path for recovery after forced interruption. Use the [packaged verification example](PACKAGING.md#verify-locally) when the test build must survive for bundled-library verification. Zoom and pan geometry are tested automatically.
+`scripts/test.sh` records and cleans its automatically allocated XCTest scratch outside Documents to avoid Finder metadata breaking test-bundle signatures, including the two SwiftPM lock files associated with that scratch. A caller-supplied `MPX_TEST_SCRATCH_PATH` and its locks remain that caller's responsibility. Use the [packaged verification example](PACKAGING.md#verify-locally) when a release test build must survive for bundled-library verification; `scripts/build.sh` manages this lifecycle automatically for local candidates. Zoom and pan geometry are tested automatically.
 
 See [PACKAGING.md](PACKAGING.md) for release packaging and verification.

@@ -100,6 +100,48 @@ def build_inputs(identity):
     return env, inputs
 
 
+def download_paths(item, downloads):
+    name = item["archive"]
+    if not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name:
+        raise RuntimeError(f"Invalid libmpv source archive name: {name}")
+    if downloads.is_symlink() or (downloads.exists() and not downloads.is_dir()):
+        raise RuntimeError(f"Unexpected libmpv download directory: {downloads}")
+    archive = downloads / name
+    partial = archive.with_suffix(archive.suffix + ".part")
+    for path in (archive, partial):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise RuntimeError(f"Unexpected libmpv download path: {path}")
+    return archive, partial
+
+
+def remove_partial_downloads(recipe, downloads):
+    # The build lock excludes active downloads. Recover only the exact partial
+    # paths in this recipe, including when a completed prefix can be reused.
+    for item in recipe["sources"]:
+        _, partial = download_paths(item, downloads)
+        partial.unlink(missing_ok=True)
+
+
+def fetch_source_archive(item, folder, downloads, run):
+    archive, partial = download_paths(item, downloads)
+    if not archive.exists():
+        try:
+            supplied = folder / item["archive"]
+            if supplied.is_file():
+                shutil.copy2(supplied, partial)
+            else:
+                run(["curl", "-fLsS", "--retry", "2", "--connect-timeout", "20", "--max-time", "300",
+                     item["url"], "-o", partial])
+            if sha256(partial) != item["sha256"]:
+                raise RuntimeError(f"libmpv source checksum mismatch: {archive}")
+            partial.replace(archive)
+        finally:
+            partial.unlink(missing_ok=True)
+    if sha256(archive) != item["sha256"]:
+        raise RuntimeError(f"libmpv source checksum mismatch: {archive}")
+    return archive
+
+
 def build(folder, root):
     if sys.version_info < (3, 12):
         raise RuntimeError("Building libmpv requires Python 3.12 or later (brew install python)")
@@ -115,6 +157,8 @@ def build(folder, root):
     prefix = generation / "prefix"
     with (root / "build.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        downloads = root / "downloads"
+        remove_partial_downloads(recipe, downloads)
         if (prefix / "build-receipt.json").is_file():
             verify_prefix(prefix, folder)
             return prefix
@@ -128,23 +172,8 @@ def build(folder, root):
                 raise RuntimeError(f"libmpv command failed; see {generation / 'build.log'}")
 
         print(f"Building pinned libmpv; log: {generation / 'build.log'}", file=sys.stderr)
-        downloads = root / "downloads"
         downloads.mkdir(exist_ok=True)
-        archives = []
-        for item in recipe["sources"]:
-            archive = downloads / item["archive"]
-            if not archive.exists():
-                supplied = folder / item["archive"]
-                if supplied.is_file():
-                    shutil.copy2(supplied, archive)
-                else:
-                    partial = archive.with_suffix(archive.suffix + ".part")
-                    run(["curl", "-fLsS", "--retry", "2", "--connect-timeout", "20", "--max-time", "300",
-                         item["url"], "-o", partial])
-                    partial.replace(archive)
-            if sha256(archive) != item["sha256"]:
-                raise RuntimeError(f"libmpv source checksum mismatch: {archive}")
-            archives.append(archive)
+        archives = [fetch_source_archive(item, folder, downloads, run) for item in recipe["sources"]]
         tools = root / f"tools-{recipe['meson']}-{recipe['ninja']}"
         if not (tools / "bin/meson").exists():
             run([sys.executable, "-m", "venv", tools])

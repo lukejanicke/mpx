@@ -18,8 +18,9 @@ import tarfile
 import urllib.parse
 import zipfile
 
-from app_staging import temporary_app_directory
+from app_staging import temporary_app_directory, verify_signature
 from libmpv_build import RECIPE, verify_prefix
+import workflow_support as support
 
 
 SYSTEM_PREFIXES = ("/System/Library/", "/usr/lib/")
@@ -133,10 +134,10 @@ def fetch_source(task):
     key = hashlib.sha256(url.encode()).hexdigest()
     cached = cache / key
     url_record = cache / (key + ".url")
+    temporary = cache / (key + ".part")
     if not cached.exists():
         # Discard metadata left by an interrupted download before retrying.
         url_record.unlink(missing_ok=True)
-        temporary = cache / (key + ".part")
         candidates = [url]
         mirror = SOURCE_MIRRORS.get(url)
         if mirror and expected == mirror[0]:
@@ -144,31 +145,39 @@ def fetch_source(task):
         fallback = SOURCE_FALLBACKS.get(url)
         if fallback and expected == fallback:
             candidates.append((FALLBACK_DIRECTORY / (fallback + extension)).as_uri())
-        for candidate in candidates:
-            try:
-                subprocess.run(["curl", "--fail", "--location", "--retry", "2", "--connect-timeout", "20",
-                                "--max-time", "300", "--silent", "--show-error", candidate, "-o", str(temporary)], check=True)
-            except subprocess.CalledProcessError:
-                if candidate == candidates[-1]:
-                    raise
-                continue
-            if expected and sha256(temporary) != expected:
-                if candidate != candidates[-1]:
-                    print(f"Rejected source checksum from {candidate}; trying verified fallback", flush=True)
+        try:
+            for candidate in candidates:
+                try:
+                    support.run(["curl", "--fail", "--location", "--retry", "2", "--connect-timeout", "20",
+                                 "--max-time", "300", "--silent", "--show-error", candidate, "-o", str(temporary)], check=True)
+                except subprocess.CalledProcessError:
+                    if candidate == candidates[-1]:
+                        raise
                     continue
-                raise RuntimeError(f"Source checksum mismatch: {candidate}")
-            if not expected and (extension.startswith(".tar.") or extension == ".tgz") and not tarfile.is_tarfile(temporary):
-                raise RuntimeError(f"Invalid source archive: {candidate}")
-            # Publish bytes only after their provenance has been written.
-            # If interrupted here, a retry discards the orphaned metadata.
-            url_record.write_text(candidate)
-            temporary.rename(cached)
-            break
+                if expected and sha256(temporary) != expected:
+                    if candidate != candidates[-1]:
+                        print(f"Rejected source checksum from {candidate}; trying verified fallback", flush=True)
+                        continue
+                    raise RuntimeError(f"Source checksum mismatch: {candidate}")
+                if not expected and (extension.startswith(".tar.") or extension == ".tgz") and not tarfile.is_tarfile(temporary):
+                    raise RuntimeError(f"Invalid source archive: {candidate}")
+                # Publish bytes only after their provenance has been written.
+                # If interrupted here, a retry discards the orphaned metadata.
+                url_record.write_text(candidate)
+                temporary.rename(cached)
+                break
+        finally:
+            temporary.unlink(missing_ok=True)
+            if not cached.exists():
+                url_record.unlink(missing_ok=True)
     checksum = sha256(cached)
     if expected and checksum != expected:
         raise RuntimeError(f"Source checksum mismatch: {url}")
     if not expected and (extension.startswith(".tar.") or extension == ".tgz") and not tarfile.is_tarfile(cached):
         raise RuntimeError(f"Invalid source archive: {url}")
+    # A verified cache may have been restored after an interrupted download.
+    # Its obsolete partial file is not another retained source artifact.
+    temporary.unlink(missing_ok=True)
     shutil.copy2(cached, destination)
     # Git archives are pinned by immutable commit; record their archive checksum.
     # Older caches and interrupted metadata writes have no known retrieval
@@ -276,10 +285,28 @@ def collect_libmpv(prefix, root, notices):
             "recipe": "recipe.json", "builder": "libmpv_build.py"}
 
 
-def main(app_path, output_path):
-    app_path, output = Path(app_path).resolve(), Path(output_path).resolve()
+def main(app_path, output_path=None, *, candidate_path=None):
+    """Package a release, or prepare one self-contained local candidate.
+
+    Candidate mode still verifies dependency sources and includes their notices,
+    but does not generate the distribution archives. The caller owns the absent
+    candidate destination and its cleanup if copying or verification fails.
+    """
+    app_path = Path(app_path).resolve()
+    candidate = None
+    if candidate_path is not None:
+        candidate = Path(candidate_path).absolute()
+        if any(path.is_symlink() for path in (candidate, *candidate.parents)):
+            raise RuntimeError(f"Candidate destination must not use symlinks: {candidate}")
+        candidate = candidate.resolve()
+        if candidate.exists():
+            raise RuntimeError(f"Candidate destination already exists: {candidate}")
+    elif output_path is None:
+        raise ValueError("A release output directory or candidate_path is required")
+    output = Path(output_path).resolve() if candidate is None else None
     project = Path(__file__).resolve().parent.parent
-    output.mkdir(parents=True, exist_ok=True)
+    if output is not None:
+        output.mkdir(parents=True, exist_ok=True)
     cache = project / "build/source-cache"
     cache.mkdir(parents=True, exist_ok=True)
     with (app_path / "Contents/Info.plist").open("rb") as stream:
@@ -333,8 +360,13 @@ def main(app_path, output_path):
             "Other `.rb` recipes specify build commands and patches. Rebuild those using Homebrew and the included recipes, "
             "staging each listed resource under the path named in its recipe. mpx's source and release scripts are in "
             "https://github.com/lukejanicke/mpx at the matching release tag. System libraries supplied by macOS are not bundled.\n")
+        source_description = (
+            "Dependency sources and build recipes were verified while preparing this local build. "
+            "Their manifest is in `dependency-sources.json`; this candidate does not imply a public release."
+            if candidate is not None else
+            "Matching dependency source archives and build recipes accompany this release on GitHub.")
         rows = ["# Third-party libraries", "", "mpx uses libmpv and FFmpeg. The distributed build uses GPLv3-or-later components.", "",
-                "Matching dependency source archives and build recipes accompany this release on GitHub.", "",
+                source_description, "",
                 "| Library | Version | Licence metadata |", "| --- | --- | --- |"]
         for formula in source_manifest:
             rows.append(f"| {formula['name']} | {formula['version']} | {json.dumps(formula['license'])} |")
@@ -359,6 +391,8 @@ def main(app_path, output_path):
                 replacement = ("@executable_path/../Frameworks/" if is_app else "@loader_path/") + linked.name
                 subprocess.run(["install_name_tool", "-change", original, replacement, str(target)], check=True)
         (resources / "dependencies.json").write_text(json.dumps(library_manifest, indent=2) + "\n")
+        if candidate is not None:
+            shutil.copy2(source_root / "manifest.json", resources / "dependency-sources.json")
         # Verify that relocation removed every non-system absolute dependency.
         for target in [app / "Contents/MacOS" / info["CFBundleExecutable"], *frameworks.iterdir()]:
             for linked in dependencies(target):
@@ -372,6 +406,13 @@ def main(app_path, output_path):
             subprocess.run(["codesign", "--force", "--sign", "-", str(target)], check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
+        if candidate is not None:
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["ditto", "--norsrc", "--noextattr", str(app), str(candidate)], check=True)
+            verify_signature(candidate)
+            print(f"Prepared candidate with {len(libraries)} libraries from {len(source_manifest)} projects", flush=True)
+            print(candidate, flush=True)
+            return candidate
         app_archive = output / (name + ".zip")
         subprocess.run(["ditto", "-c", "-k", "--norsrc", "--noextattr", "--keepParent", str(app), str(app_archive)], check=True)
         source_archive = output / (source_name + ".tar.gz")
@@ -394,4 +435,5 @@ def main(app_path, output_path):
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         raise SystemExit("Usage: scripts/package.py APP_PATH OUTPUT_DIRECTORY")
-    main(sys.argv[1], sys.argv[2])
+    with support.workflow_lock():
+        main(sys.argv[1], sys.argv[2])

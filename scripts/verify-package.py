@@ -9,10 +9,11 @@ import shutil
 import subprocess
 import sys
 
-from app_staging import temporary_app_directory
+from app_staging import temporary_app_directory, verify_signature
 
 from package import dependencies, SYSTEM_PREFIXES
 from libmpv_build import verify_prefix
+import workflow_support as support
 
 
 def runpaths(binary, executable):
@@ -30,6 +31,48 @@ def runpaths(binary, executable):
     return paths
 
 
+def verify_app(app):
+    """Verify an existing self-contained app without modifying it; return its plist."""
+    app = Path(app)
+    if app.is_symlink() or not app.is_dir():
+        raise RuntimeError("Release app must be a real directory")
+    verify_signature(app)
+    with (app / "Contents/Info.plist").open("rb") as stream:
+        info = plistlib.load(stream)
+        executable_name = info["CFBundleExecutable"]
+    if not isinstance(executable_name, str) or not executable_name or Path(executable_name).name != executable_name:
+        raise RuntimeError("Invalid release executable name")
+    frameworks = app / "Contents/Frameworks"
+    if frameworks.is_symlink() or not frameworks.resolve().is_relative_to(app.resolve()):
+        raise RuntimeError("Release Frameworks directory must be inside the app")
+    bundled_libraries = {path.resolve() for path in frameworks.iterdir()}
+    if any(not path.is_file() or not path.is_relative_to(frameworks.resolve())
+           for path in bundled_libraries):
+        raise RuntimeError("Release libraries must be files inside the bundled Frameworks directory")
+    executable = app / "Contents/MacOS" / executable_name
+    if not executable.is_file() or not executable.resolve().is_relative_to(app.resolve()):
+        raise RuntimeError("Release executable must be a file inside the app")
+    binaries = [executable, *frameworks.iterdir()]
+    for binary in binaries:
+        architectures = subprocess.check_output(["lipo", "-archs", str(binary)], text=True).split()
+        if "arm64" not in architectures:
+            raise RuntimeError(f"Library does not support Apple silicon: {binary.name}")
+        for name in dependencies(binary):
+            if name.startswith(SYSTEM_PREFIXES):
+                continue
+            if binary.resolve() in bundled_libraries and name == "@rpath/" + binary.name:
+                continue  # dylib's own install name
+            resolved = name.replace("@executable_path", str(app / "Contents/MacOS")).replace("@loader_path", str(binary.parent))
+            if not name.startswith(("@loader_path/", "@executable_path/")) or Path(resolved).resolve() not in bundled_libraries:
+                raise RuntimeError(f"Unresolved/external release dependency: {name}")
+    if not (app / "Contents/Resources/LICENSE").is_file():
+        raise RuntimeError("Missing mpx licence")
+    if not (app / "Contents/Resources/THIRD-PARTY.md").is_file():
+        raise RuntimeError("Missing dependency notices")
+    print(f"Verified signatures and relocation for {len(binaries)} binaries", flush=True)
+    return info
+
+
 def verify(archive, test_directory=None):
     if test_directory is not None:
         prefix = os.environ.get("MPX_LIBMPV_PREFIX")
@@ -41,36 +84,13 @@ def verify(archive, test_directory=None):
         root = Path(staging)
         subprocess.run(["ditto", "-x", "-k", str(archive), str(root)], check=True)
         app = root / "mpx.app"
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
-        with (app / "Contents/Info.plist").open("rb") as stream:
-            executable_name = plistlib.load(stream)["CFBundleExecutable"]
+        verify_app(app)
         frameworks = app / "Contents/Frameworks"
         bundled_libraries = {path.resolve() for path in frameworks.iterdir()}
-        if any(not path.is_file() or not path.is_relative_to(frameworks.resolve())
-               for path in bundled_libraries):
-            raise RuntimeError("Release libraries must be files inside the bundled Frameworks directory")
-        binaries = [app / "Contents/MacOS" / executable_name, *frameworks.iterdir()]
-        for binary in binaries:
-            architectures = subprocess.check_output(["lipo", "-archs", str(binary)], text=True).split()
-            if "arm64" not in architectures:
-                raise RuntimeError(f"Library does not support Apple silicon: {binary.name}")
-            for name in dependencies(binary):
-                if name.startswith(SYSTEM_PREFIXES):
-                    continue
-                if binary.resolve() in bundled_libraries and name == "@rpath/" + binary.name:
-                    continue  # dylib's own install name
-                resolved = name.replace("@executable_path", str(app / "Contents/MacOS")).replace("@loader_path", str(binary.parent))
-                if not name.startswith(("@loader_path/", "@executable_path/")) or Path(resolved).resolve() not in bundled_libraries:
-                    raise RuntimeError(f"Unresolved/external release dependency: {name}")
-        if not (app / "Contents/Resources/LICENSE").is_file():
-            raise RuntimeError("Missing mpx licence")
-        if not (app / "Contents/Resources/THIRD-PARTY.md").is_file():
-            raise RuntimeError("Missing dependency notices")
-        print(f"Verified signatures and relocation for {len(binaries)} binaries", flush=True)
         if test_directory is not None:
             test_directory = Path(test_directory)
             xctest = Path(subprocess.check_output(["xcrun", "--find", "xctest"], text=True).strip()).resolve()
-            platform = Path(subprocess.check_output(["xcrun", "--show-sdk-platform-path"], text=True).strip())
+            platform = Path(subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-platform-path"], text=True).strip())
             # XCTest bundles need Apple's test runtime in addition to system and
             # release libraries. Resolve only these exact names from this Xcode.
             test_runtime = {
@@ -120,12 +140,13 @@ def verify(archive, test_directory=None):
             # The checked LC_RPATHs must determine loading, not inherited overrides.
             test_environment = {name: value for name, value in os.environ.items() if not name.startswith("DYLD_")}
             for bundle in test_bundles:
-                subprocess.run(["/usr/bin/sandbox-exec", "-p", profile, str(xctest), str(bundle)],
-                               env=test_environment, timeout=90, check=True)
+                support.run(["/usr/bin/sandbox-exec", "-p", profile, str(xctest), str(bundle)],
+                            env=test_environment, timeout=90, check=True)
             print("All tests passed against bundled libraries with Homebrew and private libmpv reads denied", flush=True)
 
 
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3):
         raise SystemExit("Usage: scripts/verify-package.py APP_ZIP [TEST_SCRATCH_DIRECTORY]")
-    verify(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else None)
+    with support.workflow_lock():
+        verify(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else None)
