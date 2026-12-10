@@ -51,8 +51,30 @@ def dependencies(binary):
             for line in run("otool", "-L", str(binary)).splitlines()[1:]]
 
 
+def runpaths(binary):
+    output = run("otool", "-l", str(binary))
+    return re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset \d+\)", output)
+
+
+def resolve_dependency(name, binary, executable):
+    """Resolve an install name as dyld would: absolute paths, @loader_path,
+    @executable_path, and @rpath through the loading binary's LC_RPATHs."""
+    def expand(value):
+        for token, base in (("@loader_path", binary.parent), ("@executable_path", executable.parent)):
+            if value == token or value.startswith(token + "/"):
+                return Path(str(base) + value[len(token):])
+        return Path(value)
+
+    if name.startswith("@rpath/"):
+        candidates = [expand(rpath) / name[len("@rpath/"):] for rpath in runpaths(binary)]
+    else:
+        candidates = [expand(name)]
+    return next((path for path in candidates if path.is_absolute() and path.exists()), None)
+
+
 def inventory(executable, libmpv=None):
-    graph, pending = {}, [executable.resolve()]
+    executable = executable.resolve()
+    graph, pending = {}, [executable]
     while pending:
         binary = pending.pop()
         if binary in graph:
@@ -61,8 +83,8 @@ def inventory(executable, libmpv=None):
         for name in dependencies(binary):
             if name.startswith(SYSTEM_PREFIXES):
                 continue
-            path = Path(name)
-            if not path.is_absolute() or not path.exists():
+            path = resolve_dependency(name, binary, executable)
+            if path is None:
                 raise RuntimeError(f"Unresolved dependency in {binary.name}: {name}")
             path = path.resolve()
             if path == binary:  # dylib's own install name
@@ -72,7 +94,7 @@ def inventory(executable, libmpv=None):
             linked[name] = path
             pending.append(path)
         graph[binary] = linked
-    libraries = sorted(p for p in graph if p != executable.resolve())
+    libraries = sorted(p for p in graph if p != executable)
     if len({p.name for p in libraries}) != len(libraries):
         raise RuntimeError("Bundled libraries have conflicting filenames")
     return graph, libraries
