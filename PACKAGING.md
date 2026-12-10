@@ -89,17 +89,30 @@ Pushing an approved `vMAJOR.MINOR.PATCH` tag triggers `.github/workflows/release
 
 Hosted macOS VMs may not provide accelerated OpenGL. The workflow explicitly allows display-dependent tests to skip only when creating that display fails; codec decoding, resume/seek, playback errors, geometry logic, overlay layout and timeline tests still run. Other playback/rendering errors remain failures. **Run the complete local test suite and inspect playback on a supported physical Mac before approving a release tag.** The full local suite does not enable these skips by default.
 
-Only push a version tag after the maintainer approves the release. Ordinary commits do not publish an app. The workflow can also be run manually against `main` to perform a preflight build without publishing. It uploads its packages as workflow artifacts for inspection.
+Ordinary commits do not publish an app. Running the workflow manually against `main` performs a preflight: the same build, tests, packaging and checks, with the packages uploaded as workflow artifacts and nothing published. The runner's Homebrew libraries can differ from the local Mac's, so a local package passing does not prove the release build will pass. A pushed tag cannot be reused even if its release fails, so **every release requires a passing preflight on the exact commit to be tagged.**
 
-Before a release, update the app version, increment its build number, update the changelog, and verify the changes. Commit them with the existing author/signing identity. After approval, create and push the tag:
+Release in this order:
 
-```sh
-git tag -s v0.1.6 -m 'mpx 0.1.6'
-git push origin main
-git push origin v0.1.6
-```
+1. Update the app version, increment its build number, date the changelog entry, package locally and run the checks in [Verify locally](#verify-locally). Commit with the existing author/signing identity.
+2. Push `main` and run the preflight on that commit:
 
-The version above is an example; it must match the version in `Info.plist`. GitHub Actions creates the downloadable release automatically. Check the workflow result and download/check the resulting assets before announcing it.
+   ```sh
+   git push origin main
+   gh workflow run release.yml --ref main && sleep 5
+   gh run watch "$(gh run list --workflow release.yml --branch main --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId')" --exit-status
+   ```
+
+   If it fails, fix the problem, commit, push and run the preflight again. No version number is consumed.
+3. After the preflight passes and the maintainer approves the release, confirm `main` has not moved since the preflight, then create and push the signed tag on that commit:
+
+   ```sh
+   git tag -s v0.1.6 -m 'mpx 0.1.6'
+   git push origin v0.1.6
+   ```
+
+4. Check the workflow result, then download and check the published assets before announcing the release.
+
+The version above is an example; it must match the version in `Info.plist`. If a tagged run still fails before publishing, leave the tag in place and ship the corrections as the next patch version, recording the unpublished version in the changelog.
 
 ## Package locally
 

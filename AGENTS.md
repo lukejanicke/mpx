@@ -30,6 +30,6 @@ The commands, cache policy and recovery behaviour are documented in [PACKAGING.m
 
 Compilation and tests use the private libmpv prefix and Homebrew. The managed candidate and installed app bundle their playback libraries. Do not install a raw executable or dependency-bound intermediate app. Preserve the pinned recipe, bundled libraries, source provenance and licence notices.
 
-Run checks appropriate to the change. A public release also requires the full local test suite and playback inspection on a supported physical Mac; hosted-runner display skips do not replace that coverage. Follow the version and changelog rules in `PACKAGING.md`.
+Run checks appropriate to the change. A public release also requires the full local test suite and playback inspection on a supported physical Mac; hosted-runner display skips do not replace that coverage. Before tagging, push `main` and require a passing manual run of the release workflow on the exact commit to be tagged, as described in `PACKAGING.md`; a pushed tag cannot be reused. Follow the version and changelog rules in `PACKAGING.md`.
 
 User acceptance for local installation does not authorise GitHub publication. Verify repository ownership, effective Git author, signing identity and GitHub authentication as required by the user's Git instructions. Preserve existing remotes and identity configuration; do not change global Git configuration. Do not push, publish, create a pull request or push a release tag without explicit authorisation.
