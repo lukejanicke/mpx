@@ -2,8 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-10
+
 - Toggle play/pause immediately on releasing a single left-click on the video. Double-clicking restores the prior play/pause state and toggles fullscreen, while control-panel interactions remain unchanged.
 - Redesign the playback controls as a single-row glass capsule: play/pause, compact elapsed and remaining times around a full-length progress line, an audio and subtitles menu when the file has choices, scrollable volume and fullscreen. Start, end and 10-second skips move to the keyboard and menus.
+- Manage local builds, installation and recovery through one verified candidate.
+- Read installed Homebrew recipes with Homebrew 7 when collecting dependency sources for packaging.
 
 ## [0.1.9] - 2026-10-08
 
