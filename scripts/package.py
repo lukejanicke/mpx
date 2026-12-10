@@ -91,7 +91,8 @@ require "json"
 resources = lambda { |r| {name:r.name, url:r.url, sha256:r.checksum.to_s, specs:r.specs} }
 puts JSON.generate(ARGV.map { |root|
   recipe = Dir["#{root}/.brew/*.rb"].first
-  f = Formulary.factory(recipe)
+  # Homebrew 7 loads source files only through from_path; older versions via factory.
+  f = Formulary.respond_to?(:from_path) ? Formulary.from_path(recipe) : Formulary.factory(recipe)
   {name:f.name, version:f.pkg_version.to_s, license:f.license, homepage:f.homepage,
    keg:root, recipe:recipe, source:resources.call(f.stable.resource),
    resources:f.resources.map(&resources),
