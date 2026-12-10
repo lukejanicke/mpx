@@ -81,9 +81,11 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         }
         video = display
         surface = PlayerSurface(frame: NSRect(origin: .zero, size: windowSize))
-        let window = PlayerWindow(contentRect: surface.frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        let window = PlayerWindow(contentRect: surface.frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
         window.title = "mpx"
+        // Video runs under the standard opaque title bar, which shows and
+        // hides with the controls instead of taking space from the video.
         window.backgroundColor = .black
         window.contentMinSize = NSSize(width: min(280, windowSize.width), height: min(280, windowSize.width) * 9 / 16)
         window.contentAspectRatio = NSSize(width: 16.0 / 9.0, height: 1)
@@ -153,7 +155,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         feedback.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
         feedback.textColor = .white
         feedback.wantsLayer = true
-        feedback.topAnchor.constraint(equalTo: surface.topAnchor, constant: 28).isActive = true
+        feedback.topAnchor.constraint(equalTo: surface.topAnchor, constant: 44).isActive = true
         feedback.isHidden = true
     }
 
@@ -406,6 +408,36 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         controlsBackdrop.frame = controls.frame.insetBy(dx: -padding, dy: -padding)
     }
 
+    // MARK: Title bar
+
+    /// AppKit's title bar container: the traffic lights and title.
+    private var titlebarContainer: NSView? { window?.standardWindowButton(.closeButton)?.superview?.superview }
+    /// The title bar's height; pointer positions within it keep the chrome visible.
+    var titleStripHeight: CGFloat {
+        guard let window else { return 28 }
+        return max(28, surface.bounds.height - window.contentLayoutRect.height)
+    }
+    /// The title bar fades only while a file is open in a window; empty
+    /// windows keep it, and macOS manages it in fullscreen.
+    private var managesTitleBar: Bool {
+        fileURL != nil && !stopped && !fullscreenTransition && window?.styleMask.contains(.fullScreen) == false
+    }
+    var isTitleBarVisible: Bool { titlebarContainer.map { !$0.isHidden && $0.alphaValue > 0 } ?? true }
+    func pointerInTitleStrip(_ point: NSPoint) -> Bool {
+        surface.bounds.contains(point) && point.y >= surface.bounds.maxY - titleStripHeight
+    }
+    private var pointerIsInTitleStrip: Bool {
+        guard let window, window.isKeyWindow else { return false }
+        return pointerInTitleStrip(surface.convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
+    private func showTitleBar() {
+        if let container = titlebarContainer {
+            container.isHidden = false
+            container.layer?.removeAllAnimations()
+            container.alphaValue = 1
+        }
+    }
+
     private func updateTrackChoices() {
         let audio = tracks.filter { $0.type == "audio" }.count
         controls?.hasTrackChoices = audio > 1 || tracks.contains { $0.type == "sub" }
@@ -463,28 +495,43 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         progress.alphaValue = 1
         progress.hoverTime.layer?.removeAllAnimations()
         progress.hoverTime.alphaValue = 1
+        showTitleBar()
         scheduleHide()
     }
     private func scheduleHide() {
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.controlsBackdrop.isHovered, !self.controls.isHovered, !self.progress.isHovered, !self.progress.isDragging, self.gesture == nil else { return }
+            guard let self, !self.controlsBackdrop.isHovered, !self.controls.isHovered, !self.progress.isHovered,
+                  !self.progress.isDragging, self.gesture == nil, !self.pointerIsInTitleStrip else { return }
             if let focus = self.window?.firstResponder as? NSView, focus.isDescendant(of: self.controls) { return }
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
-                self.controls.animator().alphaValue = 0
-                self.controlsBackdrop.animator().alphaValue = 0
-                self.progress.animator().alphaValue = 0
-                self.progress.hoverTime.animator().alphaValue = 0
-            } completionHandler: { [weak self] in
-                guard let self, self.controls.alphaValue == 0 else { return }
-                self.controls.isHidden = true
-                self.controlsBackdrop.isHidden = true
-                self.progress.isHidden = true
-            }
+            self.hideOverlay(animated: true)
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+
+    /// Fades the controls and, for an open file in a window, the title bar.
+    /// Faded traffic lights are hidden, so they cannot take stray clicks.
+    func hideOverlay(animated: Bool) {
+        hideWork?.cancel()
+        let fadesTitleBar = managesTitleBar
+        let container = titlebarContainer
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.2 : 0
+            controls.animator().alphaValue = 0
+            controlsBackdrop.animator().alphaValue = 0
+            progress.animator().alphaValue = 0
+            progress.hoverTime.animator().alphaValue = 0
+            if fadesTitleBar { container?.animator().alphaValue = 0 }
+        } completionHandler: { [weak self] in
+            guard let self, self.controls.alphaValue == 0 else { return }
+            self.controls.isHidden = true
+            self.controlsBackdrop.isHidden = true
+            self.progress.isHidden = true
+            if fadesTitleBar, self.managesTitleBar, let container, container.alphaValue == 0 {
+                container.isHidden = true
+            }
+        }
     }
     func pointerLeft() { if !controlsBackdrop.isHovered, !controls.isHovered, !progress.isHovered { scheduleHide() } }
     private func showFeedback(_ text: String, persistent: Bool = false) {
@@ -629,6 +676,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
     func windowWillEnterFullScreen(_ notification: Notification) {
         surface.cancelPlaybackClick()
         fullscreenTransition = true
+        showTitleBar()
         window?.contentResizeIncrements = NSSize(width: 1, height: 1)
     }
     func windowDidEnterFullScreen(_ notification: Notification) {

@@ -305,6 +305,8 @@ final class PlayerSurface: NSView {
         let point = convert(event.locationInWindow, from: nil)
         if !bounds.contains(point) || hypot(point.x - start.x, point.y - start.y) >= 4 {
             cancelPlaybackClick()
+            // Dragging the video moves the window, since its title bar is usually hidden.
+            if let window, !window.styleMask.contains(.fullScreen) { window.performDrag(with: event) }
         }
     }
     override func mouseUp(with event: NSEvent) {

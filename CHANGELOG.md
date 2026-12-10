@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Run the video the full height of the window, with the standard title bar appearing over it and fading with the playback controls, staying visible while the pointer rests in it. Drag the video to move the window.
+
 ## [0.1.10] - 2026-12-10
 
 - Toggle play/pause immediately on releasing a single left-click on the video. Double-clicking restores the prior play/pause state and toggles fullscreen, while control-panel interactions remain unchanged.

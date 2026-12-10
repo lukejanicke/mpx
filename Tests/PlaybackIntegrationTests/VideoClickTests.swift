@@ -14,6 +14,12 @@ final class VideoClickTests: XCTestCase {
         guard let path = ProcessInfo.processInfo.environment["MPX_TEST_VIDEO_PATH"] else {
             throw XCTSkip("Set MPX_TEST_VIDEO_PATH to run video-click playback tests.")
         }
+        let player = try makeEmptyPlayer()
+        load(player, url: URL(fileURLWithPath: path))
+        return player
+    }
+
+    private func makeEmptyPlayer() throws -> PlayerWindowController {
         _ = NSApplication.shared
         let historyURL = FileManager.default.temporaryDirectory.appendingPathComponent("mpx-click-test-\(UUID().uuidString).json")
         let player: PlayerWindowController
@@ -32,7 +38,6 @@ final class VideoClickTests: XCTestCase {
             player.shutdown()
             try? FileManager.default.removeItem(at: historyURL)
         }
-        load(player, url: URL(fileURLWithPath: path))
         return player
     }
 
@@ -134,6 +139,37 @@ final class VideoClickTests: XCTestCase {
         wait(for: [unexpected], timeout: clickWait)
         if player.engine.handle != nil { player.engine.onEvent = original }
         XCTAssertEqual(player.snapshot.paused, paused)
+    }
+
+    func testTitleBarFadesWithControlsOnlyForAnOpenFile() throws {
+        let empty = try makeEmptyPlayer()
+        let emptyWindow = try XCTUnwrap(empty.window)
+        XCTAssertTrue(emptyWindow.styleMask.contains(.fullSizeContentView))
+        XCTAssertFalse(emptyWindow.titlebarAppearsTransparent, "The title bar keeps its standard opaque appearance")
+        XCTAssertEqual(empty.surface.frame.height, emptyWindow.frame.height, accuracy: 0.5, "Video runs under the title bar")
+        empty.hideOverlay(animated: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertTrue(empty.isTitleBarVisible, "Empty windows keep their title bar")
+
+        let player = try makeLoadedPlayer()
+        let close = try XCTUnwrap(player.window?.standardWindowButton(.closeButton))
+        player.showControls()
+        XCTAssertTrue(player.isTitleBarVisible)
+        player.hideOverlay(animated: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertFalse(player.isTitleBarVisible)
+        XCTAssertNil(player.window?.contentView?.superview?.hitTest(close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: nil)) as? NSButton,
+                     "Hidden traffic lights must not take clicks")
+        player.showControls()
+        XCTAssertTrue(player.isTitleBarVisible)
+        XCTAssertNotNil(player.visibleControlsPanelFrame, "The title bar and controls appear together")
+
+        let top = player.surface.bounds.maxY
+        XCTAssertGreaterThanOrEqual(player.titleStripHeight, 28)
+        XCTAssertTrue(player.pointerInTitleStrip(NSPoint(x: 200, y: top - 2)))
+        XCTAssertTrue(player.pointerInTitleStrip(NSPoint(x: 200, y: top - player.titleStripHeight)))
+        XCTAssertFalse(player.pointerInTitleStrip(NSPoint(x: 200, y: top - player.titleStripHeight - 1)))
+        XCTAssertFalse(player.pointerInTitleStrip(NSPoint(x: 200, y: top + 1)))
     }
 
     func testSingleClickTogglesImmediatelyOnRelease() throws {
