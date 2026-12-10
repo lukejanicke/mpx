@@ -1,8 +1,26 @@
 import AppKit
 import PlayerLogic
 
+/// Dark system glass behind the controls row. It never takes clicks; the
+/// surface excludes its frame from video click actions instead.
 private final class ControlsBackdrop: NSView {
+    private let glass = NSGlassEffectView(frame: .zero)
     var hoverChanged: ((Bool) -> Void)?
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        appearance = NSAppearance(named: .darkAqua)
+        glass.style = .regular
+        glass.tintColor = NSColor.black.withAlphaComponent(0.35)
+        glass.autoresizingMask = [.width, .height]
+        glass.frame = bounds
+        addSubview(glass)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func layout() {
+        super.layout()
+        glass.frame = bounds
+        glass.cornerRadius = bounds.height / 2
+    }
     private(set) var isHovered = false
     private var tracking: NSTrackingArea?
     override func updateTrackingAreas() {
@@ -102,16 +120,13 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func setupControls() {
-        controlsBackdrop.wantsLayer = true
-        controlsBackdrop.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.65).cgColor
-        controlsBackdrop.layer?.cornerRadius = 6
         controlsBackdrop.setAccessibilityElement(false)
         surface.addSubview(controlsBackdrop)
         controlsBackdrop.hoverChanged = { [weak self] entered in if entered { self?.showControls() } else { self?.scheduleHide() } }
-        controls = ControlsView(start: { [weak self] in self?.goToStart() }, back: { [weak self] in self?.skip(-10) },
-                                toggle: { [weak self] in self?.togglePlayback() }, forward: { [weak self] in self?.skip(10) },
-                                end: { [weak self] in self?.goToEnd() },
-                                full: { [weak self] in self?.toggleFullscreen() }, mute: { [weak self] in self?.toggleMute() })
+        controls = ControlsView(toggle: { [weak self] in self?.togglePlayback() },
+                                full: { [weak self] in self?.toggleFullscreen() }, mute: { [weak self] in self?.toggleMute() },
+                                volumeStep: { [weak self] delta in self?.adjustVolume(by: delta) },
+                                tracks: { [weak self] anchor in self?.showTrackMenu(from: anchor) })
         controls.hoverChanged = { [weak self] entered in if entered { self?.showControls() } else { self?.scheduleHide() } }
         controls.timeClicked = { [weak self] in self?.goToTime() }
         surface.addSubview(controls)
@@ -158,6 +173,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         snapshot.duration = 0
         snapshot.eof = false
         tracks = []
+        updateTrackChoices()
         zoomState.reset()
         applyTransform()
         window?.title = url.lastPathComponent
@@ -187,7 +203,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
                 fitWindow(to: size)
             }
             layoutControls()
-        case .tracks(let tracks): self.tracks = tracks
+        case .tracks(let tracks): self.tracks = tracks; updateTrackChoices(); layoutControls()
         case .failure(let message):
             loading = false
             presentError(message)
@@ -371,29 +387,60 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         surface.layoutSubtreeIfNeeded()
     }
 
+    /// The controls form one glass capsule centred near the bottom of the
+    /// fitted video, at most 720 points wide, with 4 points of padding
+    /// around the 44-point row.
     private func layoutControls() {
         guard let controls, surface.bounds.width > 0, surface.bounds.height > 0 else { return }
         let fitted = zoomState.fitted
         let videoWidth = fileURL == nil ? surface.bounds.width : fitted.width
         let videoHeight = fileURL == nil ? surface.bounds.height : fitted.height
-        // Match the panel's side and bottom margins; ease them in tiny windows.
-        let margin = min(16, max(4, (videoWidth - 273) / 2))
-        let width = max(1, videoWidth - 2 * margin - 16)
-        // Rounded stroke caps extend 1.5 points past their centre endpoints.
-        let controlWidth = max(1, width - 21)
-        let size = NSSize(width: controlWidth, height: controls.height(for: controlWidth))
-        let inset = margin + 18.5
-        controls.frame = NSRect(x: surface.bounds.midX - size.width / 2,
-                               y: (surface.bounds.height - videoHeight) / 2 + inset,
-                               width: size.width, height: size.height)
+        let margin = min(16, max(4, (videoWidth - 240) / 2))
+        let padding: CGFloat = 4
+        let barWidth = max(1, min(720, videoWidth - 2 * margin))
+        controls.frame = NSRect(x: (surface.bounds.width - barWidth) / 2 + padding,
+                                y: (surface.bounds.height - videoHeight) / 2 + margin + padding,
+                                width: max(1, barWidth - 2 * padding), height: ControlsView.rowHeight)
         controls.layoutSubtreeIfNeeded()
-        progress.frame = NSRect(x: surface.bounds.midX - width / 2, y: controls.frame.maxY + 8,
-                                width: width, height: 24)
-        controlsBackdrop.frame = controls.frame.union(progress.frame).insetBy(dx: -8, dy: -8)
-        // Match the lower hover boxes' bottom padding to their side padding.
-        controlsBackdrop.frame.origin.y -= 10.5
-        controlsBackdrop.frame.size.height += 10.5
+        progress.frame = controls.convert(controls.trackFrame, to: surface)
+        controlsBackdrop.frame = controls.frame.insetBy(dx: -padding, dy: -padding)
+    }
 
+    private func updateTrackChoices() {
+        let audio = tracks.filter { $0.type == "audio" }.count
+        controls?.hasTrackChoices = audio > 1 || tracks.contains { $0.type == "sub" }
+    }
+
+    func showTrackMenu(from anchor: NSView) {
+        let menu = NSMenu()
+        func add(_ title: String, _ value: [String], selected: Bool) {
+            let item = NSMenuItem(title: title, action: #selector(chooseTrack(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = value
+            item.state = selected ? .on : .off
+            menu.addItem(item)
+        }
+        let audio = tracks.filter { $0.type == "audio" }
+        if audio.count > 1 {
+            menu.addItem(.sectionHeader(title: "Audio"))
+            for track in audio { add(track.label, ["aid", String(track.id)], selected: track.selected) }
+        }
+        let subtitles = tracks.filter { $0.type == "sub" }
+        if !subtitles.isEmpty {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(.sectionHeader(title: "Subtitles"))
+            add("Off", ["sid", "no"], selected: !subtitles.contains { $0.selected })
+            for track in subtitles { add(track.label, ["sid", String(track.id)], selected: track.selected) }
+        }
+        showControls()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.maxY + 6), in: anchor)
+        scheduleHide()
+    }
+
+    @objc private func chooseTrack(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? [String] else { return }
+        engine.set(value[0], value[1])
+        showControls()
     }
 
     private func applyTransform() {

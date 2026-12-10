@@ -214,11 +214,9 @@ final class PlaybackIntegrationTests: XCTestCase {
                 started = true
                 ready.fulfill()
                 let bar = player.progress
-                let videoWidth = player.surface.bounds.width
-                let margin = min(16, max(4, (videoWidth - 273) / 2))
-                XCTAssertEqual(bar.trackWidth, videoWidth - 2 * margin - 37, accuracy: 1)
+                XCTAssertGreaterThanOrEqual(bar.trackWidth, ControlsView.minimumTrackWidth - 2 * bar.endInset)
                 bar.beginInteraction(at: bar.thumbCenter)
-                bar.drag(to: NSPoint(x: 12 + (bar.bounds.width - 24) * 20 / state.duration, y: bar.bounds.midY))
+                bar.drag(to: bar.point(for: 20))
                 XCTAssertTrue(bar.isThumbVisible)
             } else if started, !released, state.paused, abs(state.position - 20) < 0.2 {
                 preview.fulfill()
@@ -288,69 +286,71 @@ final class PlaybackIntegrationTests: XCTestCase {
         XCTAssertFalse(bar.isThumbVisible)
     }
 
-    func testOverlayGroupsStayCentredAndDoNotOverlapInSmallWindows() {
+    func testTimelineRowKeepsTargetsAndCollapsesInOrder() {
         _ = NSApplication.shared
-        let controls = ControlsView(start: {}, back: {}, toggle: {}, forward: {}, end: {}, full: {}, mute: {})
-        for width in [900.0, 680.0, 600.0, 400.0, 252.0, 235.0, 680.0] {
-            controls.frame = NSRect(x: 0, y: 0, width: width, height: controls.height(for: width))
-            controls.needsLayout = true
-            controls.layoutSubtreeIfNeeded()
-            let transport = controls.transport.frame
-            let utilities = controls.utilities.frame
-            let time = controls.timeFrame
-            XCTAssertEqual(transport.midX, width / 2, accuracy: 0.5)
-            XCTAssertEqual(time.minX, 0, accuracy: 0.5)
-            let timeButton = controls.subviews.compactMap { $0 as? NSButton }.first!
-            let line = CTLineCreateWithAttributedString(NSAttributedString(string: timeButton.title,
-                attributes: [.font: timeButton.font!]))
-            let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-            XCTAssertEqual((time.width - ink.width) / 2, (time.height - ink.height) / 2, accuracy: 0.01)
-            XCTAssertEqual(utilities.maxX, width, accuracy: 0.5)
-            XCTAssertFalse(time.intersects(transport))
-            XCTAssertFalse(utilities.intersects(transport))
-            XCTAssertFalse(time.intersects(utilities))
-            for button in controls.transport.views {
-                XCTAssertEqual(button.frame.width, 44, accuracy: 0.5)
-                XCTAssertEqual(button.frame.height, 44, accuracy: 0.5)
-                let imageRect = (button as! NSButton).cell!.imageRect(forBounds: button.bounds)
-                XCTAssertEqual(imageRect.midX, button.bounds.midX, accuracy: 0.5)
-                XCTAssertEqual(imageRect.midY, button.bounds.midY, accuracy: 0.5)
+        let controls = ControlsView(toggle: {}, full: {}, mute: {})
+        controls.update(PlaybackSnapshot(position: 257, duration: 287, paused: true))
+        for tracks in [false, true] {
+            controls.hasTrackChoices = tracks
+            for width in [712.0, 480.0, 360.0, 300.0, 250.0, 200.0, 712.0] {
+                controls.frame = NSRect(x: 0, y: 0, width: width, height: ControlsView.rowHeight)
+                controls.needsLayout = true
+                controls.layoutSubtreeIfNeeded()
+                let buttons = controls.visibleButtons
+                XCTAssertEqual(controls.play.frame.minX, 0)
+                XCTAssertEqual(controls.fullscreen.frame.maxX, width, accuracy: 0.5)
+                for button in buttons {
+                    XCTAssertEqual(button.frame.size, NSSize(width: 44, height: 44))
+                    let imageRect = button.cell!.imageRect(forBounds: button.bounds)
+                    XCTAssertEqual(imageRect.midX, button.bounds.midX, accuracy: 0.5)
+                    XCTAssertEqual(imageRect.midY, button.bounds.midY, accuracy: 0.5)
+                }
+                var items = buttons.map(\.frame) + [controls.trackFrame]
+                if controls.timeFrame.width > 0 { items.append(controls.timeFrame) }
+                if let remaining = controls.remainingFrame { items.append(remaining) }
+                for (index, item) in items.enumerated() {
+                    XCTAssertTrue(controls.bounds.contains(item))
+                    for other in items[(index + 1)...] { XCTAssertFalse(item.intersects(other), "\(item) overlaps \(other) at \(width)") }
+                }
+                let showsTracks = buttons.contains(controls.tracksButton)
+                let showsElapsed = controls.timeFrame.width > 0
+                if width >= 712 { XCTAssertTrue(controls.remainingFrame != nil && showsElapsed && showsTracks == tracks) }
+                if width <= 200 { XCTAssertNil(controls.remainingFrame) }
+                // Collapse order: remaining time, then the track menu, then elapsed time.
+                if controls.remainingFrame != nil { XCTAssertTrue(showsElapsed && showsTracks == tracks) }
+                if showsTracks || !tracks { XCTAssertTrue(showsElapsed || !showsTracks) }
+                if !tracks { XCTAssertFalse(showsTracks) }
+                if showsElapsed { XCTAssertGreaterThanOrEqual(controls.trackFrame.width, ControlsView.minimumTrackWidth) }
             }
-            XCTAssertEqual(controls.isCompact, controls.height(for: width) > 44)
         }
     }
 
-    func testPanelContainsCentredHitAreasAndTimestampIsNoninteractive() throws {
+    func testGlassCapsuleIsCentredCappedAndHostsTheSeekLine() throws {
         let player = try makePlayer()
         defer { player.shutdown() }
-        for width in [900.0, 600.0, 280.0] {
+        for width in [1600.0, 900.0, 600.0, 280.0] {
             player.window!.setContentSize(NSSize(width: width, height: width * 9 / 16))
             player.surface.layoutSubtreeIfNeeded()
             let controls = player.surface.subviews.compactMap { $0 as? ControlsView }.first!
             let panel = player.controlsPanelFrame
-            XCTAssertEqual(panel.minX, panel.minY, accuracy: 0.5)
-            XCTAssertEqual(player.surface.bounds.maxX - panel.maxX, panel.minY, accuracy: 0.5)
-            XCTAssertEqual(controls.frame.minY - panel.minY, 18.5, accuracy: 0.5)
-            XCTAssertEqual(controls.frame.minY - panel.minY, controls.frame.minX - panel.minX, accuracy: 0.5)
-            XCTAssertEqual(panel.maxY - player.progress.frame.maxY, 8, accuracy: 0.5)
+            let bounds = player.surface.bounds
+            let margin = min(16, max(4, (bounds.width - 240) / 2))
+            XCTAssertEqual(panel.midX, bounds.midX, accuracy: 0.5)
+            XCTAssertEqual(panel.minY, margin, accuracy: 0.5)
+            XCTAssertEqual(panel.width, min(720, bounds.width - 2 * margin), accuracy: 0.5)
+            XCTAssertEqual(panel.height, 52)
+            XCTAssertEqual(controls.frame, panel.insetBy(dx: 4, dy: 4))
             XCTAssertTrue(panel.contains(player.progress.frame))
-            XCTAssertEqual(player.progress.frame.minX - panel.minX, 8, accuracy: 0.5)
-            XCTAssertEqual(panel.maxX - player.progress.frame.maxX, 8, accuracy: 0.5)
-            let visibleLeft = player.progress.frame.minX + 10.5
-            let visibleRight = player.progress.frame.maxX - 10.5
-            XCTAssertEqual(visibleLeft - panel.minX, panel.maxY - player.progress.frame.midY - 1.5, accuracy: 0.5)
-            XCTAssertEqual(controls.frame.minX, visibleLeft, accuracy: 0.5)
-            XCTAssertEqual(controls.frame.maxX, visibleRight, accuracy: 0.5)
-            XCTAssertEqual(player.progress.frame.minY - controls.frame.maxY, 8)
-            XCTAssertEqual(player.progress.frame.midY - 1.5 - controls.frame.maxY, 18.5)
-            if !controls.isCompact { XCTAssertEqual(panel.height, 102.5) }
-            for button in controls.transport.views + [controls.volume, controls.fullscreen] {
-                XCTAssertTrue(panel.contains(button.convert(button.bounds, to: player.surface)))
+            XCTAssertEqual(player.progress.frame.midY, controls.frame.midY, accuracy: 0.5)
+            for button in controls.visibleButtons {
+                let frame = button.convert(button.bounds, to: player.surface)
+                XCTAssertTrue(panel.contains(frame))
+                XCTAssertFalse(frame.intersects(player.progress.frame))
             }
-            XCTAssertEqual(player.progress.bounds.height, 24)
             XCTAssertEqual(player.progress.thumbCenter.y, player.progress.bounds.midY)
             player.progress.update(position: 10, duration: 90)
             player.progress.pointerMoved(to: player.progress.thumbCenter)
+            XCTAssertGreaterThan(player.progress.lineWidth, 3, "The line thickens under the pointer")
             XCTAssertGreaterThan(player.progress.hoverTime.frame.minY, panel.maxY)
             XCTAssertNil(player.progress.hoverTime.hitTest(player.progress.hoverTime.frame.origin))
             XCTAssertTrue(player.progress.hoverTime.superview === player.surface)
@@ -435,14 +435,15 @@ final class PlaybackIntegrationTests: XCTestCase {
     func testScrubHoverTimeClampsAtEndsAndTracksPointerWithoutSeeking() {
         let bar = ProgressView(frame: NSRect(x: 0, y: 0, width: 500, height: 44))
         bar.update(position: 10, duration: 90)
-        bar.pointerMoved(to: NSPoint(x: 250, y: 12))
+        let lineY = bar.bounds.midY
+        bar.pointerMoved(to: NSPoint(x: 250, y: lineY))
         XCTAssertEqual(bar.hoverPosition ?? -1, 45, accuracy: 0.01)
         XCTAssertEqual(bar.position, 10, "Hovering must not seek")
-        bar.pointerMoved(to: NSPoint(x: -10, y: 12))
+        bar.pointerMoved(to: NSPoint(x: -10, y: lineY))
         XCTAssertEqual(bar.hoverPosition, 0)
-        bar.pointerMoved(to: NSPoint(x: 600, y: 12))
+        bar.pointerMoved(to: NSPoint(x: 600, y: lineY))
         XCTAssertEqual(bar.hoverPosition, 90)
-        bar.pointerMoved(to: NSPoint(x: 250, y: 30))
+        bar.pointerMoved(to: NSPoint(x: 250, y: lineY + 18))
         XCTAssertNil(bar.hoverPosition)
         bar.update(position: 0, duration: 0)
         XCTAssertNil(bar.hoverPosition)

@@ -8,6 +8,17 @@ public enum PlaybackTime {
         return parts.map { $0 < 10 ? "0\($0)" : String($0) }.joined(separator: ":")
     }
 
+    /// Compact clock text: `4:17` for files under an hour, `1:04:17` otherwise.
+    /// The hour field follows the file's duration so the width stays stable.
+    public static func display(_ seconds: Double, duration: Double) -> String {
+        let value = seconds.isFinite ? Int(min(Double(Int.max / 2), max(0, seconds))) : 0
+        let twoDigits = { (part: Int) in part < 10 ? "0\(part)" : String(part) }
+        if duration.isFinite, duration >= 3600 {
+            return "\(value / 3600):\(twoDigits(value / 60 % 60)):\(twoDigits(value % 60))"
+        }
+        return "\(value / 60):\(twoDigits(value % 60))"
+    }
+
     public static func parse(_ text: String) -> Double? {
         let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
         guard (1...3).contains(parts.count) else { return nil }

@@ -26,7 +26,7 @@ class OverlayButton: NSButton {
     }
     override func mouseEntered(with event: NSEvent) {
         wantsLayer = true
-        layer?.cornerRadius = 6
+        layer?.cornerRadius = min(bounds.width, bounds.height) / 2
         layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
     }
     override func mouseExited(with event: NSEvent) {
@@ -37,6 +37,9 @@ class OverlayButton: NSButton {
 final class SymbolButton: OverlayButton {
     override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
     var actionHandler: (() -> Void)?
+    /// Receives ±5 steps from scrolling over the button, when set.
+    var scrollHandler: ((Double) -> Void)?
+    private var scrollAccumulator: CGFloat = 0
 
     init(symbol: String, label: String, size: CGFloat = 20) {
         super.init(frame: .zero)
@@ -67,6 +70,17 @@ final class SymbolButton: OverlayButton {
         layer?.transform = CATransform3DMakeTranslation(0, flag ? -1 : 0, 0)
     }
     @objc private func performAction() { actionHandler?() }
+    override func scrollWheel(with event: NSEvent) {
+        guard let scrollHandler else { return super.scrollWheel(with: event) }
+        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
+        scrollAccumulator += event.isDirectionInvertedFromDevice ? -delta : delta
+        while abs(scrollAccumulator) >= 12 {
+            let step: CGFloat = scrollAccumulator > 0 ? 1 : -1
+            scrollAccumulator -= step * 12
+            scrollHandler(Double(step) * 5)
+        }
+        if event.phase == .ended || event.momentumPhase == .ended { scrollAccumulator = 0 }
+    }
 }
 
 private final class TimeButton: OverlayButton {
@@ -77,8 +91,8 @@ private final class TimeButton: OverlayButton {
     func width(for font: NSFont) -> CGFloat {
         let line = CTLineCreateWithAttributedString(NSAttributedString(string: title, attributes: [.font: font]))
         let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-        // Match horizontal padding to the ink's existing padding in a 44-point target.
-        return ink.width + 44 - ink.height
+        // Pill-shaped hover target with 10 points either side of the text.
+        return ceil(ink.width) + 20
     }
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
@@ -103,96 +117,125 @@ private final class TimeButton: OverlayButton {
     }
 }
 
+/// A single-row timeline bar: play, elapsed time, the seek track, remaining
+/// time and utilities. The seek line itself is a sibling ProgressView that the
+/// window controller places over `trackFrame`.
 final class ControlsView: NSView {
-    let play = SymbolButton(symbol: "play.fill", label: "Play / Pause (Space)", size: 23)
-    let volume = SymbolButton(symbol: "speaker.wave.2.fill", label: "Mute / Unmute (M)", size: 20)
-    let fullscreen = SymbolButton(symbol: "arrow.up.left.and.arrow.down.right", label: "Toggle Full Screen (Control–Command–F)", size: 18)
-    private let time = TimeButton(title: "00:00:00 / 00:00:00", target: nil, action: nil)
+    static let rowHeight: CGFloat = 44
+    static let minimumTrackWidth: CGFloat = 96
+    let play = SymbolButton(symbol: "play.fill", label: "Play / Pause (Space)", size: 19)
+    let tracksButton = SymbolButton(symbol: "captions.bubble", label: "Audio and Subtitles", size: 17)
+    let volume = SymbolButton(symbol: "speaker.wave.2.fill", label: "Mute / Unmute (M)", size: 17)
+    let fullscreen = SymbolButton(symbol: "arrow.up.left.and.arrow.down.right", label: "Toggle Full Screen (Control–Command–F)", size: 15)
+    private let elapsed = TimeButton(title: "0:00", target: nil, action: nil)
+    private let remaining = TimeButton(title: "−0:00", target: nil, action: nil)
     private var tracking: NSTrackingArea?
-    private(set) var transport: NSStackView!
-    private(set) var utilities: NSStackView!
-    private(set) var isCompact = false
-    var timeFrame: NSRect { time.frame }
+    private var showsTotal = false
+    private var state = PlaybackSnapshot()
+    private var displayed = 0.0
+    var hasTrackChoices = false { didSet { if oldValue != hasTrackChoices { needsLayout = true } } }
+    private(set) var trackFrame = NSRect.zero
+    var timeFrame: NSRect { elapsed.frame }
+    var remainingFrame: NSRect? { remaining.isHidden ? nil : remaining.frame }
+    var visibleButtons: [SymbolButton] { [play, tracksButton, volume, fullscreen].filter { !$0.isHidden } }
     var hoverChanged: ((Bool) -> Void)?
     var timeClicked: (() -> Void)?
     private(set) var isHovered = false
 
-    init(start: @escaping () -> Void, back: @escaping () -> Void, toggle: @escaping () -> Void,
-         forward: @escaping () -> Void, end: @escaping () -> Void, full: @escaping () -> Void, mute: @escaping () -> Void) {
+    init(toggle: @escaping () -> Void, full: @escaping () -> Void, mute: @escaping () -> Void,
+         volumeStep: @escaping (Double) -> Void = { _ in }, tracks: @escaping (NSView) -> Void = { _ in }) {
         super.init(frame: .zero)
         wantsLayer = true
-        let beginning = SymbolButton(symbol: "backward.end.fill", label: "Go to Start (Option–Left Arrow)")
-        let rewind = SymbolButton(symbol: "backward.fill", label: "Back 10 Seconds (Left Arrow)", size: 22)
-        let advance = SymbolButton(symbol: "forward.fill", label: "Forward 10 Seconds (Right Arrow)", size: 22)
-        let ending = SymbolButton(symbol: "forward.end.fill", label: "Go to End (Option–Right Arrow)")
-        beginning.actionHandler = start; rewind.actionHandler = back; play.actionHandler = toggle
-        advance.actionHandler = forward; ending.actionHandler = end
+        play.actionHandler = toggle
         fullscreen.actionHandler = full
         volume.actionHandler = mute
-        volume.toolTip = "Click to mute / unmute · Volume: Up / Down · Mute: M"
+        volume.scrollHandler = volumeStep
+        volume.toolTip = "Click to mute / unmute · Scroll or Up / Down for volume · Mute: M"
+        tracksButton.actionHandler = { [unowned self] in tracks(self.tracksButton) }
+        tracksButton.isHidden = true
 
-        time.isBordered = false
-        time.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-        time.contentTintColor = .white
-        time.alphaValue = 1
-        time.focusRingType = .none
-        time.toolTip = "Go to Time… (Shift–Command–G)"
-        time.setAccessibilityLabel("Playback time. Click to go to a time.")
-        time.target = self; time.action = #selector(goToTime)
-        time.wantsLayer = true
-        transport = NSStackView(views: [beginning, rewind, play, advance, ending])
-        utilities = NSStackView(views: [volume, fullscreen])
-        for stack in [transport!, utilities!] {
-            stack.orientation = .horizontal
-            stack.alignment = .centerY
-            addSubview(stack)
+        for (button, label) in [(elapsed, "Elapsed time. Click to go to a time."),
+                                (remaining, "Remaining time. Click to show the total duration.")] {
+            button.isBordered = false
+            button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            button.contentTintColor = .white
+            button.focusRingType = .none
+            button.wantsLayer = true
+            button.setAccessibilityLabel(label)
+            button.target = self
+            addSubview(button)
         }
-        transport.spacing = 4
-        utilities.spacing = 8
-        addSubview(time)
+        elapsed.toolTip = "Go to Time… (Shift–Command–G)"
+        elapsed.action = #selector(goToTime)
+        remaining.toolTip = "Show remaining or total time"
+        remaining.action = #selector(toggleRemaining)
+        for button in [play, tracksButton, volume, fullscreen] { addSubview(button) }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     @objc private func goToTime() { timeClicked?() }
+    @objc private func toggleRemaining() { showsTotal.toggle(); refreshTime() }
 
-    /// The transport stays centred; time and utilities share the seek-line edges.
-    /// In small windows the information moves above the buttons instead of
-    /// scaling their symbols or click targets down.
-    func height(for width: CGFloat) -> CGFloat {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-        let timeWidth = time.width(for: font)
-        return width >= 236 + 2 * (timeWidth + 20) ? 44 : 94
-    }
-
+    /// Items collapse in a fixed order, keeping 44-point targets, so the seek
+    /// track never shrinks below a usable width: remaining time, then the
+    /// track menu, then elapsed time.
     override func layout() {
         super.layout()
-        isCompact = height(for: bounds.width) > 44
-        transport.spacing = min(4, max(0, (bounds.width - 220) / 4))
-        let transportWidth = transport.fittingSize.width
-        utilities.spacing = isCompact ? 4 : 8
-        let utilityWidth = utilities.fittingSize.width
-        transport.frame = NSRect(x: bounds.midX - transportWidth / 2, y: 0, width: transportWidth, height: 44)
-        time.font = .monospacedDigitSystemFont(ofSize: isCompact ? 11 : 13, weight: .medium)
-        time.alignment = .center
-        let timeWidth = time.width(for: time.font!)
-        let informationY: CGFloat = isCompact ? 50 : 0
-        time.frame = NSRect(x: 0, y: informationY, width: timeWidth, height: 44)
-        utilities.frame = NSRect(x: bounds.width - utilityWidth, y: informationY, width: utilityWidth, height: 44)
+        let height = Self.rowHeight
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        let elapsedWidth = elapsed.width(for: font)
+        let remainingWidth = remaining.width(for: font)
+        var showRemaining = true, showTracks = hasTrackChoices, showElapsed = true
+        func fixedWidth() -> CGFloat {
+            height * CGFloat(3 + (showTracks ? 1 : 0)) + (showElapsed ? elapsedWidth : 0) + (showRemaining ? remainingWidth : 0)
+        }
+        if bounds.width - fixedWidth() < Self.minimumTrackWidth { showRemaining = false }
+        if bounds.width - fixedWidth() < Self.minimumTrackWidth { showTracks = false }
+        if bounds.width - fixedWidth() < Self.minimumTrackWidth { showElapsed = false }
+        remaining.isHidden = !showRemaining
+        tracksButton.isHidden = !showTracks
+        elapsed.isHidden = !showElapsed
+
+        play.frame = NSRect(x: 0, y: 0, width: height, height: height)
+        var x = play.frame.maxX
+        elapsed.frame = NSRect(x: x, y: 0, width: showElapsed ? elapsedWidth : 0, height: height)
+        x = elapsed.frame.maxX
+        var right = bounds.width
+        for button in [fullscreen, volume] + (showTracks ? [tracksButton] : []) {
+            right -= height
+            button.frame = NSRect(x: right, y: 0, width: height, height: height)
+        }
+        remaining.frame = NSRect(x: right - (showRemaining ? remainingWidth : 0), y: 0,
+                                 width: showRemaining ? remainingWidth : 0, height: height)
+        right = remaining.frame.minX
+        trackFrame = NSRect(x: x, y: 0, width: max(0, right - x), height: height)
     }
 
     func update(_ state: PlaybackSnapshot, displayedPosition: Double? = nil) {
-        play.setSymbol(state.paused ? "play.fill" : "pause.fill", size: 23)
+        self.state = state
+        displayed = displayedPosition ?? state.position
+        play.setSymbol(state.paused ? "play.fill" : "pause.fill", size: 19)
         play.setAccessibilityLabel(state.paused ? "Play" : "Pause")
-        time.title = "\(PlaybackTime.string(displayedPosition ?? state.position)) / \(PlaybackTime.string(state.duration))"
-        needsLayout = true
-        let symbol = Self.volumeSymbol(volume: state.volume, muted: state.muted)
-        volume.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(
-            NSImage.SymbolConfiguration(pointSize: 20, weight: .regular))
+        refreshTime()
+        volume.setSymbol(Self.volumeSymbol(volume: state.volume, muted: state.muted), size: 17)
         volume.setAccessibilityLabel(state.muted ? "Unmute (volume \(Int(state.volume))%)" : "Mute (volume \(Int(state.volume))%)")
     }
 
+    private func refreshTime() {
+        let duration = state.duration
+        let elapsedText = PlaybackTime.display(displayed, duration: duration)
+        let remainingText = showsTotal ? PlaybackTime.display(duration, duration: duration)
+            : "−" + PlaybackTime.display(max(0, duration - displayed), duration: duration)
+        if elapsed.title != elapsedText || remaining.title != remainingText {
+            let resized = elapsed.title.count != elapsedText.count || remaining.title.count != remainingText.count
+            elapsed.title = elapsedText
+            remaining.title = remainingText
+            if resized { needsLayout = true }
+        }
+    }
+
     func setFullscreen(_ value: Bool) {
-        fullscreen.setSymbol(value ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", size: 18)
+        fullscreen.setSymbol(value ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", size: 15)
     }
 
     static func volumeSymbol(volume: Double, muted: Bool) -> String {

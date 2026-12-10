@@ -13,7 +13,7 @@ final class HoverTimestamp: NSView {
     }
     override var intrinsicContentSize: NSSize {
         let ink = CTLineGetBoundsWithOptions(textLine, .useGlyphPathBounds)
-        return NSSize(width: ceil(ink.width) + 8, height: ceil(ink.height) + 8)
+        return NSSize(width: ceil(ink.width) + 14, height: ceil(ink.height) + 8)
     }
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
@@ -57,33 +57,37 @@ final class ProgressView: NSControl {
         hoverTime.textColor = .white
         hoverTime.wantsLayer = true
         hoverTime.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.65).cgColor
-        hoverTime.layer?.cornerRadius = 4
+        hoverTime.layer?.cornerRadius = 8
         hoverTime.isHidden = true
         hoverTime.setAccessibilityElement(false)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    // The hit area extends 12 points from the line centre at each edge.
-    private var lineStart: CGFloat { 12 }
-    private var lineEnd: CGFloat { max(lineStart, bounds.width - 12) }
-    var trackWidth: CGFloat { lineEnd - lineStart + 3 }
-    private var lineY: CGFloat { min(12, bounds.midY) }
-    var thumbCenter: NSPoint {
+    /// Space between each end of the view and the line's centre endpoints.
+    var endInset: CGFloat = 8 { didSet { needsDisplay = true } }
+    private var lineStart: CGFloat { endInset }
+    private var lineEnd: CGFloat { max(lineStart, bounds.width - endInset) }
+    var trackWidth: CGFloat { lineEnd - lineStart + lineWidth }
+    private var lineY: CGFloat { bounds.midY }
+    /// Thin at rest; thicker while the pointer is over the line or dragging.
+    var lineWidth: CGFloat { isEnabled && (isDragging || hoverPosition != nil) ? 5 : 3 }
+    func point(for position: Double) -> NSPoint {
         let fraction = duration > 0 ? min(1, max(0, position / duration)) : 0
         return NSPoint(x: lineStart + (lineEnd - lineStart) * fraction, y: lineY)
     }
+    var thumbCenter: NSPoint { point(for: position) }
     var hoverPosition: Double? {
         guard isEnabled, let pointer, isDragging || abs(pointer.y - lineY) <= 12 else { return nil }
         return Double(min(1, max(0, (pointer.x - lineStart) / max(1, lineEnd - lineStart)))) * duration
     }
     private func updateHoverTime() {
         guard let position = hoverPosition, let pointer else { hoverTime.isHidden = true; return }
-        hoverTime.stringValue = PlaybackTime.string(position)
+        hoverTime.stringValue = PlaybackTime.display(position, duration: duration)
         let size = hoverTime.intrinsicContentSize
         let width = size.width
         let center = min(bounds.width - width / 2, max(width / 2, pointer.x))
-        let rect = NSRect(x: center - width / 2, y: lineY + 34, width: width, height: size.height)
+        let rect = NSRect(x: center - width / 2, y: bounds.maxY + 14, width: width, height: size.height)
         hoverTime.frame = convert(rect, to: superview)
         hoverTime.isHidden = false
     }
@@ -105,16 +109,16 @@ final class ProgressView: NSControl {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        drawLine(from: lineStart, to: lineEnd, color: .white.withAlphaComponent(0.2))
+        drawLine(from: lineStart, to: lineEnd, color: .white.withAlphaComponent(0.32))
         if position > 0 { drawLine(from: lineStart, to: thumbCenter.x, color: .white) }
         if isThumbVisible {
             NSColor.white.setFill()
-            NSBezierPath(ovalIn: NSRect(x: thumbCenter.x - 5, y: thumbCenter.y - 5, width: 10, height: 10)).fill()
+            NSBezierPath(ovalIn: NSRect(x: thumbCenter.x - 6, y: thumbCenter.y - 6, width: 12, height: 12)).fill()
         }
     }
     private func drawLine(from start: CGFloat, to end: CGFloat, color: NSColor) {
         let path = NSBezierPath()
-        path.lineWidth = 3
+        path.lineWidth = lineWidth
         path.lineCapStyle = .round
         path.move(to: NSPoint(x: start, y: lineY))
         path.line(to: NSPoint(x: end, y: lineY))

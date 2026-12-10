@@ -13,6 +13,15 @@ final class PlaybackLogicTests: XCTestCase {
         XCTAssertEqual(PlaybackTime.string(.nan), "00:00:00")
     }
 
+    func testCompactDisplayFollowsDuration() {
+        XCTAssertEqual(PlaybackTime.display(257, duration: 287), "4:17")
+        XCTAssertEqual(PlaybackTime.display(5, duration: 287), "0:05")
+        XCTAssertEqual(PlaybackTime.display(3599, duration: 3599), "59:59")
+        XCTAssertEqual(PlaybackTime.display(257, duration: 3600), "0:04:17")
+        XCTAssertEqual(PlaybackTime.display(5025, duration: 7200), "1:23:45")
+        XCTAssertEqual(PlaybackTime.display(.nan, duration: .nan), "0:00")
+    }
+
     func testHoldThresholdAccelerationAndCap() {
         let gesture = ScanGesture(direction: -1, started: 0)
         XCTAssertNil(gesture.speed(at: 0.399))
